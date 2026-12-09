@@ -66,6 +66,8 @@
   .dir-row { display: flex; gap: 8px; margin-bottom: 6px; }
   .project-row { display: flex; gap: 8px; margin-bottom: 6px; }
   .mini-btn { cursor: pointer; border: 1px solid var(--border); background: transparent; color: var(--muted); border-radius: 7px; padding: 6px 10px; font-size: 12px; white-space: nowrap; }
+  .btn:disabled, .mini-btn:disabled { opacity: .4; cursor: not-allowed; filter: grayscale(.5); }
+  .btn:disabled:hover, .mini-btn:disabled:hover { border-color: var(--border); color: var(--muted); }
   .mini-btn:hover { color: var(--text); border-color: var(--accent); }
   .mini-btn.danger:hover { color: var(--err); border-color: var(--err); }
   .mini-btn.on { color: var(--on); }
@@ -522,7 +524,7 @@ function renderIntegrations() {
     html += '<div class="gh-search-result-head">最近的配置备份（可回滚）：</div>';
     html += '<div class="skills">' + integData.backups.slice(0, 5).map(b =>
       '<div class="skill"><div class="meta"><div class="name">' + esc(b) + '</div>'
-      + '<div class="folder">' + (b.indexOf('config.toml') === 0 ? 'Codex config.toml' : '') + '</div></div>'
+      + '<div class="folder">' + esc((function () { const m = /^(?:([a-z0-9-]+)__)?(.+?)\.\d{4}-\d{2}-\d{2}T/.exec(b); return m ? ((m[1] || 'codex') === 'codex' ? 'Codex' : m[1]) + ' ' + m[2] : ''; })()) + '</div></div>'
       + '<button class="mini-btn danger mcp-rollback" data-backup="' + esc(b) + '">回滚</button></div>').join('') + '</div>';
   }
   box.innerHTML = html;
@@ -617,22 +619,30 @@ function renderIntegrations() {
 /* ---------- 安装 MCP ---------- */
 let mcpPreview = null;
 
+function syncInstallBtn() {
+  const ok = !!($('#mcpName').value.trim() && $('#mcpCommand').value.trim());
+  $('#mcpDoInstall').disabled = !ok;
+  $('#mcpDoInstall').title = ok ? '' : '先填「名称」和「命令」才能写入';
+  return ok;
+}
+
 function openMcpInstall() {
   mcpPreview = null;
   $('#mcpRepo').value = '';
   $('#mcpName').value = '';
   $('#mcpCommand').value = '';
   $('#mcpArgs').value = '';
-  $('#mcpHint').textContent = '粘贴一个 GitHub MCP 仓库地址（owner/repo 或完整链接），点「识别」';
-  $('#mcpDoInstall').disabled = true;
+  $('#mcpHint').textContent = '两条路都行：① 填仓库地址点「识别」自动猜命令；② 直接手动填下面的名称和命令。';
+  syncInstallBtn();
   $('#mcpModal').hidden = false;
+  $('#mcpRepo').focus();
 }
 
 async function mcpDetect() {
   const repo = $('#mcpRepo').value.trim();
-  if (!repo) { $('#mcpHint').textContent = '先填仓库地址'; return; }
+  if (!repo) { $('#mcpHint').textContent = '先填仓库地址'; $('#mcpRepo').focus(); return; }
   $('#mcpHint').textContent = '正在读取仓库…';
-  $('#mcpDoInstall').disabled = true;
+  syncInstallBtn();
   try {
     const r = await api('/api/integrations/preview-mcp', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repo })
@@ -643,26 +653,31 @@ async function mcpDetect() {
       const c = r.candidates[0];
       $('#mcpCommand').value = c.command;
       $('#mcpArgs').value = c.args.join(' ');
-      let hint = '识别到 ' + r.candidates.length + ' 个候选命令，已填入第一个（来源：' + c.label + '）。**请自己核对**，不对就手改。';
+      let hint = '识别到 ' + r.candidates.length + ' 个候选命令，已填入第一个（来源：' + c.label + '）。请自己核对，不对就手改。';
       if (r.packageName) hint += ' 包名：' + r.packageName;
       $('#mcpHint').textContent = hint;
     } else {
       $('#mcpHint').textContent = (r.readmeError ? '⚠ ' + r.readmeError + '。' : '')
-        + '没能从 README 认出启动命令，请按仓库说明手动填写 command 和 args。';
+        + '没能从 README 认出启动命令，请在下面手动填写命令和参数。';
     }
-    $('#mcpDoInstall').disabled = !($('#mcpName').value && $('#mcpCommand').value);
   } catch (e) {
-    $('#mcpHint').textContent = '⚠ ' + e.message;
+    $('#mcpHint').textContent = '⚠ 识别失败：' + e.message + '　—　可以直接在下面手动填写名称和命令，照样能装。';
   }
+  syncInstallBtn();
 }
 
 async function mcpInstall() {
-  const name = $('#mcpName').value.trim();
-  const command = $('#mcpCommand').value.trim();
-  const args = $('#mcpArgs').value.trim() ? $('#mcpArgs').value.trim().split(/\s+/) : [];
-  if (!confirm('要往 Codex 配置里写入：\n\n[mcp_servers.' + name + ']\ncommand = "' + command + '"\nargs = [' + args.map(a => '"' + a + '"').join(', ') + ']\n\n写入前会自动备份原文件。继续？')) return;
-  $('#mcpDoInstall').disabled = true;
   try {
+    const name = $('#mcpName').value.trim();
+    const command = $('#mcpCommand').value.trim();
+    if (!name || !command) {
+      toast('名称和命令都要填', false);
+      syncInstallBtn();
+      return;
+    }
+    const args = $('#mcpArgs').value.trim() ? $('#mcpArgs').value.trim().split(/\s+/) : [];
+    if (!confirm('要往 Codex 配置里写入：\n\n[mcp_servers.' + name + ']\ncommand = "' + command + '"\nargs = [' + args.map(a => '"' + a + '"').join(', ') + ']\n\n写入前会自动备份原文件。继续？')) return;
+    $('#mcpDoInstall').disabled = true;
     const r = await api('/api/integrations/install-mcp', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ kind: 'codex', name, command, args })
@@ -672,7 +687,7 @@ async function mcpInstall() {
     loadIntegrations();
   } catch (e) {
     toast('安装失败: ' + e.message, false);
-    $('#mcpDoInstall').disabled = false;
+    syncInstallBtn();
   }
 }
 
@@ -1247,6 +1262,10 @@ async function loadConfig() {
   $('#ghWideBtn').onclick = () => $('#ghPanel').classList.toggle('wide');
   $('#mcpDetect').onclick = mcpDetect;
   $('#mcpDoInstall').onclick = mcpInstall;
+  ['#mcpName', '#mcpCommand'].forEach((sel) => {
+    const el = $(sel);
+    if (el) el.addEventListener('input', syncInstallBtn);
+  });
   $('#mcpCancel').onclick = () => { $('#mcpModal').hidden = true; };
   $('#mcpRepo').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') mcpDetect(); });
   initTip();

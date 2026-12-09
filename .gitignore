@@ -15,8 +15,12 @@ cache/
 *.zip
 !docs/assets/*
 
-# 本地测试残留
+# 本地测试与运行时状态（含令牌/备份，绝不入库）
 build/.[a-z]*/
+src/config.json
+src/token.txt
+src/installed.json
+src/backups/
 *.log
 *.bak
 

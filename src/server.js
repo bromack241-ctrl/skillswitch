@@ -17,6 +17,28 @@ const exec = (cmd, opts, cb) => {
   return childProcess.exec(cmd, Object.assign({ windowsHide: true }, opts || {}), cb);
 };
 const execSync = (cmd, opts) => childProcess.execSync(cmd, Object.assign({ windowsHide: true }, opts || {}));
+
+// 原子写：先写同目录临时文件再 rename，写到一半崩溃也不会留下半截配置
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch (e) {}
+}
+function atomicWriteFileSync(file, content) {
+  const tmp = file + '.' + process.pid + '.' + require('crypto').randomBytes(4).toString('hex') + '.tmp';
+  try {
+    const fd = fs.openSync(tmp, 'w');
+    try { fs.writeFileSync(fd, content, 'utf8'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    for (let i = 0; ; i++) {
+      try { fs.renameSync(tmp, file); break; } catch (e) {
+        // Windows 上目标文件被杀毒/索引器短暂占用时会 EPERM/EACCES/EBUSY，稍等重试
+        if (i >= 4 || ['EPERM', 'EACCES', 'EBUSY'].indexOf(e.code) < 0) throw e;
+        sleepSync(50 * (i + 1));
+      }
+    }
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    throw e;
+  }
+}
 const tls = require('tls');
 const net = require('net');
 
@@ -43,7 +65,7 @@ function loadInstalled() {
   return installedRepos;
 }
 function saveInstalled() {
-  try { fs.writeFileSync(INSTALLED_FILE, JSON.stringify(installedRepos, null, 2), 'utf8'); } catch (e) {}
+  try { atomicWriteFileSync(INSTALLED_FILE, JSON.stringify(installedRepos, null, 2)); } catch (e) {}
 }
 function allSkillDirs(cfg) {
   const dirs = [];
@@ -69,7 +91,12 @@ loadInstalled();
 
 /* ---------- 版本 / 图标 ---------- */
 const APP_ID = 'skillswitch';
-const APP_VERSION = '1.7.0';
+// 版本号唯一事实源是 package.json：打包版由 build/build.mjs 注入 EMBEDDED_APP_VERSION，开发模式直接读取
+const APP_VERSION = (function () {
+  if (typeof EMBEDDED_APP_VERSION !== 'undefined' && EMBEDDED_APP_VERSION) return EMBEDDED_APP_VERSION;
+  try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version || '0.0.0'; }
+  catch (e) { return '0.0.0'; }
+})();
 
 /* ---------- 安全：本地访问令牌 ---------- */
 const TOKEN_FILE = path.join(DATA_DIR, 'token.txt');
@@ -96,10 +123,23 @@ const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1', '[::1]'];
 function isLoopbackHost(h) {
   return LOOPBACK_HOSTS.indexOf(String(h || '').toLowerCase()) >= 0;
 }
+// 服务只允许绑定回环地址（见 normalizeHost），Host 头也必须是回环名，防 DNS rebinding
 function hostHeaderAllowed(boundHost, hostHeader) {
   const name = String(hostHeader || '').toLowerCase().replace(/:\d+$/, '');
-  if (isLoopbackHost(boundHost)) return isLoopbackHost(name);
-  return true;
+  return isLoopbackHost(boundHost) && isLoopbackHost(name);
+}
+
+// 首页会把 API_TOKEN 内联进 HTML，绑定 0.0.0.0 / 局域网 IP 等于把令牌发给全网段，一律拒绝
+let hostWarned = false;
+function normalizeHost(h) {
+  if (typeof h !== 'string' || !h) return DEFAULT_CONFIG.host;
+  if (isLoopbackHost(h)) return h;
+  if (!hostWarned) {
+    hostWarned = true;
+    console.warn('[警告] 拒绝非回环监听地址 ' + h + '，已改用 ' + DEFAULT_CONFIG.host);
+    log('警告: 拒绝非回环绑定 ' + h);
+  }
+  return DEFAULT_CONFIG.host;
 }
 
 const DEFAULT_CONFIG = {
@@ -136,21 +176,35 @@ function expandTilde(p) {
   return p;
 }
 
+// 配置缓存：按 mtime+size 判断是否需要重读，避免每个请求都同步读盘 + JSON.parse
+let configCache = null;
 function loadConfig() {
+  let st = null;
+  try { st = fs.statSync(CONFIG_FILE); } catch (e) {}
+  if (st && configCache && configCache.mtimeMs === st.mtimeMs && configCache.size === st.size) {
+    return structuredClone(configCache.cfg);
+  }
   let cfg;
   try {
     const raw = fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^\uFEFF/, '');
     cfg = JSON.parse(raw);
+    if (!cfg || typeof cfg !== 'object') throw new Error('config.json 不是对象');
   } catch (e) {
     cfg = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
-    try { fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + '\n', 'utf8'); } catch (_) {}
+    // 只在文件不存在时写入默认配置；文件损坏时不覆盖，免得把用户配置冲掉
+    if (!st) { try { atomicWriteFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + '\n'); } catch (_) {} }
+    else log('config.json 解析失败，本次使用默认配置: ' + (e.message || e));
   }
   if (!Array.isArray(cfg.agents) || cfg.agents.length === 0) cfg.agents = JSON.parse(JSON.stringify(DEFAULT_CONFIG.agents));
   if (!Number.isInteger(cfg.port)) cfg.port = DEFAULT_CONFIG.port;
-  if (typeof cfg.host !== 'string' || !cfg.host) cfg.host = DEFAULT_CONFIG.host;
+  cfg.host = normalizeHost(cfg.host);
   if (!Array.isArray(cfg.projects)) cfg.projects = [];
   if (!cfg.github || typeof cfg.github !== 'object') cfg.github = JSON.parse(JSON.stringify(DEFAULT_CONFIG.github));
   manualProxy = (cfg.github && typeof cfg.github.proxy === 'string' && cfg.github.proxy.trim()) ? cfg.github.proxy.trim() : null;
+  try {
+    const st2 = fs.statSync(CONFIG_FILE);
+    configCache = { mtimeMs: st2.mtimeMs, size: st2.size, cfg: structuredClone(cfg) };
+  } catch (e) { configCache = null; }
   return cfg;
 }
 
@@ -161,7 +215,7 @@ function saveConfig(cfg) {
   const clean = {
     // 端口/监听地址未提交时沿用磁盘旧值，避免"保存设置"把改过的端口悄悄重置回默认值
     port: Number.isInteger(cfg.port) ? cfg.port : (Number.isInteger(prev.port) ? prev.port : DEFAULT_CONFIG.port),
-    host: (typeof cfg.host === 'string' && cfg.host) ? cfg.host : (typeof prev.host === 'string' && prev.host ? prev.host : DEFAULT_CONFIG.host),
+    host: normalizeHost((typeof cfg.host === 'string' && cfg.host) ? cfg.host : (typeof prev.host === 'string' && prev.host ? prev.host : DEFAULT_CONFIG.host)),
     agents: [],
     projects: [],
     github: {
@@ -187,7 +241,8 @@ function saveConfig(cfg) {
   for (const p of (cfg.projects || [])) {
     if (typeof p === 'string' && p.trim()) clean.projects.push(p.trim());
   }
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(clean, null, 2) + '\n', 'utf8');
+  atomicWriteFileSync(CONFIG_FILE, JSON.stringify(clean, null, 2) + '\n');
+  configCache = null;
   try { recommendCache = { time: 0, value: null }; } catch (e) {}
   return clean;
 }
@@ -709,29 +764,147 @@ async function uninstallRepo(cfg, repoFullName) {
 }
 
 /* ---------- MCP / 插件 扫描（只读，第一步先「看得见」） ---------- */
-// 极简 TOML 读取：只取「段名 + 段内键值」，够用且不引依赖
+// 极简 TOML 读取：只取「段名 + 段内键值」，够用且不引依赖。
+// 支持：段头行尾注释、[[数组表]]（作为边界）、多行数组/行内表、字符串内转义引号与 #。
+// 不支持：三引号多行字符串（Codex 配置里基本不用）。
+
+// 去掉字符串之外的 # 注释
+function stripTomlComment(s) {
+  let q = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) {
+      if (c === '\\' && q === '"') { i++; continue; }
+      if (c === q) q = null;
+      continue;
+    }
+    if (c === '"' || c === "'") { q = c; continue; }
+    if (c === '#') return s.slice(0, i);
+  }
+  return s;
+}
+
+// 一行里未闭合的 [ / { 数量（忽略字符串与注释），用来跳过多行数组里的行
+function tomlBracketDelta(line) {
+  const s = stripTomlComment(line);
+  let d = 0, q = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) {
+      if (c === '\\' && q === '"') { i++; continue; }
+      if (c === q) q = null;
+      continue;
+    }
+    if (c === '"' || c === "'") q = c;
+    else if (c === '[' || c === '{') d++;
+    else if (c === ']' || c === '}') d--;
+  }
+  return d;
+}
+
+// 识别段头：[a.b] / [a."b"] / 行尾注释；[[arr]] 返回带 "[[" 前缀的路径（只当边界，不会被当成普通段匹配）
+function tomlHeaderPath(line) {
+  const m = /^\s*\[(\[?)\s*([^\[\]]+?)\s*\](\]?)\s*(?:#.*)?$/.exec(line);
+  if (!m || m[1] !== m[3]) return null;
+  const p = m[2].replace(/"/g, '').replace(/\s*\.\s*/g, '.');
+  return m[1] ? '[[' + p : p;
+}
+
+// 每一行的段头路径；不是段头、或位于多行数组内部的行为 null
+function tomlHeaders(lines) {
+  const out = new Array(lines.length).fill(null);
+  let depth = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (depth <= 0) {
+      depth = 0;
+      const h = tomlHeaderPath(lines[i]);
+      if (h !== null) { out[i] = h; continue; }
+    }
+    depth += tomlBracketDelta(lines[i]);
+  }
+  return out;
+}
+
+function tomlScalar(val) {
+  if (val[0] === '"') {
+    const ESC = { n: '\n', t: '\t', r: '\r', '"': '"', '\\': '\\' };
+    let out = '';
+    for (let i = 1; i < val.length; i++) {
+      const c = val[i];
+      if (c === '\\') { const n = val[++i]; out += ESC[n] !== undefined ? ESC[n] : (n || ''); continue; }
+      if (c === '"') return out;
+      out += c;
+    }
+    return out;
+  }
+  if (val[0] === "'") {
+    const end = val.indexOf("'", 1);
+    return end > 0 ? val.slice(1, end) : val.slice(1);
+  }
+  return stripTomlComment(val).trim();
+}
+
 function parseTomlLite(text) {
   const sections = [];
   let cur = null;
-  for (const raw of String(text || '').split(/\r?\n/)) {
-    const line = raw.trim();
+  const lines = String(text || '').split(/\r?\n/);
+  const headers = tomlHeaders(lines);
+  for (let i = 0; i < lines.length; i++) {
+    if (headers[i] !== null) { cur = { path: headers[i], keys: {} }; sections.push(cur); continue; }
+    const line = lines[i].trim();
     if (!line || line.startsWith('#')) continue;
-    const sec = /^\[(.+)\]$/.exec(line);
-    if (sec) { cur = { path: sec[1], keys: {} }; sections.push(cur); continue; }
-    const kv = /^([A-Za-z0-9_.\-"]+)\s*=\s*(.+)$/.exec(line);
-    if (!kv || !cur) continue;
+    const kv = /^([A-Za-z0-9_.\-"]+)\s*=\s*(.*)$/.exec(line);
+    if (!kv) continue;
     let val = kv[2].trim();
-    if (val.startsWith('"') || val.startsWith("'")) {
-      const q = val[0];
-      const end = val.indexOf(q, 1);
-      if (end > 0) val = val.slice(1, end);
-    } else {
-      const hash = val.indexOf('#');
-      if (hash >= 0) val = val.slice(0, hash).trim();
+    // 多行数组 / 行内表：把后续行拼起来直到括号闭合
+    let depth = tomlBracketDelta(val);
+    while (depth > 0 && i + 1 < lines.length && headers[i + 1] === null) {
+      i++;
+      val += ' ' + stripTomlComment(lines[i]).trim();
+      depth += tomlBracketDelta(lines[i]);
     }
-    cur.keys[kv[1]] = val;
+    if (cur) cur.keys[kv[1].replace(/"/g, '')] = tomlScalar(val);
   }
   return sections;
+}
+
+// 写后校验：重复的段、同段内重复的键都是非法 TOML，会让 Codex 启动失败
+function tomlProblems(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const headers = tomlHeaders(lines);
+  const seen = new Set();
+  const problems = [];
+  let keys = new Set();
+  let cur = '';
+  let depth = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (headers[i] !== null) {
+      cur = headers[i];
+      if (!cur.startsWith('[[')) {
+        if (seen.has(cur)) problems.push('重复的段 [' + cur + ']');
+        seen.add(cur);
+      }
+      keys = new Set();
+      depth = 0;
+      continue;
+    }
+    if (depth > 0) { depth += tomlBracketDelta(lines[i]); continue; }
+    const kv = /^\s*([A-Za-z0-9_\-]+|"[^"]*")\s*=/.exec(lines[i]);
+    if (kv) {
+      const k = kv[1].replace(/"/g, '');
+      if (keys.has(k)) problems.push('段 [' + (cur || '根') + '] 里键 ' + k + ' 重复');
+      keys.add(k);
+    }
+    depth += tomlBracketDelta(lines[i]);
+  }
+  return problems;
+}
+
+// 只拦截「这次修改新引入的」问题，用户原有的怪写法不阻塞操作
+function tomlWriteError(oldText, newText) {
+  const before = new Set(tomlProblems(oldText));
+  const added = tomlProblems(newText).filter(p => !before.has(p));
+  return added.length ? '修改后配置会变成非法 TOML，已放弃写入：' + added.join('；') : null;
 }
 
 function scanCodex(home) {
@@ -852,19 +1025,24 @@ function scanIntegrations() {
 /* ---------- 配置备份 / 回滚 / 安装 MCP（改配置前必备份） ---------- */
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 
-function backupFile(file) {
+const BACKUP_KEEP = 20;
+// 备份名：<kind>__<文件名>.<时间戳>.bak；旧版没有 kind 前缀（当时只支持 Codex）
+const BACKUP_RE = /^(?:([a-z0-9-]+)__)?(.+?)\.(\d{4}-\d{2}-\d{2}T[\d-]+Z)\.bak$/;
+
+function backupFile(file, kind) {
   fs.mkdirSync(BACKUP_DIR, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const dest = path.join(BACKUP_DIR, path.basename(file) + '.' + stamp + '.bak');
+  const dest = path.join(BACKUP_DIR, (kind ? kind + '__' : '') + path.basename(file) + '.' + stamp + '.bak');
   fs.copyFileSync(file, dest);
   try {
-    const all = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.bak')).sort();
-    while (all.length > 20) { fs.unlinkSync(path.join(BACKUP_DIR, all.shift())); }
+    const all = listBackups();                       // 按时间新→旧
+    while (all.length > BACKUP_KEEP) fs.unlinkSync(path.join(BACKUP_DIR, all.pop()));
   } catch (e) {}
   return dest;
 }
 
-// 目前只支持 Codex：它把 MCP 放在一个 TOML 里，追加式修改最安全
+// 目前只支持 Codex：它把 MCP 放在一个 TOML 里，追加式修改最安全。
+// 新增工具时只需在这里加映射，备份/回滚会自动按 kind 找到正确的目标文件。
 function integrationTarget(kind) {
   const home = os.homedir();
   if (kind === 'codex') return { kind, label: 'Codex', file: path.join(home, '.codex', 'config.toml') };
@@ -934,19 +1112,24 @@ function installMcp(kind, name, command, args) {
     return { ok: false, error: 'MCP 名称只能用字母、数字、下划线和短横线（1~64 位）' };
   }
   if (!command || typeof command !== 'string') return { ok: false, error: '缺少启动命令' };
+  if (/[\u0000-\u001f\u007f]/.test(command)) return { ok: false, error: '启动命令里不能有换行或控制字符' };
   if (!fs.existsSync(t.file)) return { ok: false, error: '找不到配置文件：' + t.file };
   const list = Array.isArray(args) ? args.map(String) : [];
-  if (list.some(a => /[\r\n"]/.test(a))) return { ok: false, error: '参数里不能有换行或引号' };
+  if (list.some(a => /[\u0000-\u001f\u007f"]/.test(a))) return { ok: false, error: '参数里不能有换行、控制字符或引号' };
 
   const text = fs.readFileSync(t.file, 'utf8');
-  const exists = parseTomlLite(text).some(s => s.path === 'mcp_servers.' + name || s.path === 'mcp_servers."' + name + '"');
+  const exists = parseTomlLite(text).some(s => s.path === 'mcp_servers.' + name);
   if (exists) return { ok: false, error: '已经有一个叫 ' + name + ' 的 MCP 了' };
 
-  const backup = backupFile(t.file);
-  const block = '\n[mcp_servers.' + name + ']\n'
-    + 'command = ' + JSON.stringify(command) + '\n'
-    + 'args = [' + list.map(a => JSON.stringify(a)).join(', ') + ']\n';
-  fs.appendFileSync(t.file, block, 'utf8');
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const block = eol + '[mcp_servers.' + name + ']' + eol
+    + 'command = ' + JSON.stringify(command) + eol
+    + 'args = [' + list.map(a => JSON.stringify(a)).join(', ') + ']' + eol;
+  const next = text + block;
+  const bad = tomlWriteError(text, next);
+  if (bad) return { ok: false, error: bad };
+  const backup = backupFile(t.file, t.kind);
+  atomicWriteFileSync(t.file, next);
   log('安装 MCP: ' + name + ' → ' + t.file + '（备份 ' + path.basename(backup) + '）');
   return { ok: true, file: t.file, backup: path.basename(backup), added: block.trim(), name };
 }
@@ -962,13 +1145,13 @@ function setSectionEnabled(kind, prefix, name, enable, nameRe, label) {
   const text = fs.readFileSync(t.file, 'utf8');
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const lines = text.split(/\r?\n/);
-  const header = (l) => { const m = /^\s*\[(.+)\]\s*$/.exec(l); return m ? m[1].replace(/"/g, '') : null; };
+  const headers = tomlHeaders(lines);
   const path0 = prefix + '.' + name;
 
   let start = -1;
   let end = lines.length;
   for (let i = 0; i < lines.length; i++) {
-    const p = header(lines[i]);
+    const p = headers[i];
     if (p === path0) { start = i; continue; }
     if (start >= 0 && p !== null) { end = i; break; }     // 到下一个段头（含子段）为止
   }
@@ -978,11 +1161,12 @@ function setSectionEnabled(kind, prefix, name, enable, nameRe, label) {
   let changed = null;
   let found = false;
   for (let i = start + 1; i < end; i++) {
-    const m = /^(\s*)enabled\s*=\s*(true|false)\s*$/i.exec(lines[i]);
+    // 保留行尾注释：`enabled = true # 临时开启` 也要能匹配，否则会插入重复键把 TOML 改坏
+    const m = /^(\s*)enabled\s*=\s*(true|false)(\s*(?:#.*)?)$/i.exec(lines[i]);
     if (!m) continue;
     found = true;
     const before = lines[i];
-    const next = m[1] + 'enabled = ' + want;
+    const next = m[1] + 'enabled = ' + want + m[3];
     if (before !== next) { lines[i] = next; changed = before.trim() + '  →  ' + next.trim(); }
     break;
   }
@@ -992,8 +1176,11 @@ function setSectionEnabled(kind, prefix, name, enable, nameRe, label) {
   }
   if (!changed) return { ok: true, changed: false, message: '已经是这个状态了', name, enabled: !!enable };
 
-  const backup = backupFile(t.file);
-  fs.writeFileSync(t.file, lines.join(eol), 'utf8');
+  const nextText = lines.join(eol);
+  const bad = tomlWriteError(text, nextText);
+  if (bad) return { ok: false, error: bad };
+  const backup = backupFile(t.file, t.kind);
+  atomicWriteFileSync(t.file, nextText);
   log('切换 ' + (label || '项目') + ': ' + name + ' enabled=' + want + '（备份 ' + path.basename(backup) + '）');
   return { ok: true, changed, backup: path.basename(backup), name, enabled: !!enable };
 }
@@ -1018,11 +1205,11 @@ function installPlugin(kind, name) {
 
   const text = fs.readFileSync(t.file, 'utf8');
   const secs = parseTomlLite(text);
-  if (secs.some(s => s.path.replace(/"/g, '') === 'plugins.' + name)) {
+  if (secs.some(s => s.path === 'plugins.' + name)) {
     return { ok: false, error: '已经声明过这个插件了：' + name };
   }
   const market = String(name).split('@')[1] || '';
-  const markets = secs.map(s => s.path.replace(/"/g, ''))
+  const markets = secs.map(s => s.path)
     .filter(p => p.startsWith('marketplaces.'))
     .map(p => p.slice('marketplaces.'.length));
   if (!market) return { ok: false, error: '插件名要写成 名字@市场，例如 pdf@openai-primary-runtime' };
@@ -1030,16 +1217,25 @@ function installPlugin(kind, name) {
     return { ok: false, error: '配置里没声明过市场「' + market + '」。已声明的：' + (markets.join(', ') || '（无）') + '。本工具只写配置，不负责下载插件本体。' };
   }
 
-  const backup = backupFile(t.file);
-  const block = '\n[plugins."' + name + '"]\nenabled = true\n';
-  fs.appendFileSync(t.file, block, 'utf8');
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const block = eol + '[plugins."' + name + '"]' + eol + 'enabled = true' + eol;
+  const next = text + block;
+  const bad = tomlWriteError(text, next);
+  if (bad) return { ok: false, error: bad };
+  const backup = backupFile(t.file, t.kind);
+  atomicWriteFileSync(t.file, next);
   log('声明插件: ' + name + ' → ' + t.file + '（备份 ' + path.basename(backup) + '）');
   return { ok: true, file: t.file, backup: path.basename(backup), added: block.trim(), name };
 }
 
 function listBackups() {
-  try { return fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.bak')).sort().reverse(); }
-  catch (e) { return []; }
+  try {
+    return fs.readdirSync(BACKUP_DIR)
+      .map(f => ({ f, m: BACKUP_RE.exec(f) }))
+      .filter(x => x.m)
+      .sort((a, b) => b.m[3].localeCompare(a.m[3]) || b.f.localeCompare(a.f))
+      .map(x => x.f);
+  } catch (e) { return []; }
 }
 
 // 精确移除一个段（含它的子段如 .env），其余内容逐字节保留
@@ -1052,17 +1248,17 @@ function removeSection(kind, prefix, name, nameRe, label) {
   const text = fs.readFileSync(t.file, 'utf8');
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const lines = text.split(/\r?\n/);
-  const header = (l) => { const m = /^\s*\[(.+)\]\s*$/.exec(l); return m ? m[1].replace(/"/g, '') : null; };
+  const headers = tomlHeaders(lines);
   const isTarget = (p) => p === prefix + '.' + name || p.startsWith(prefix + '.' + name + '.');
 
   const keep = [];
   const removed = [];
   let i = 0;
   while (i < lines.length) {
-    const p = header(lines[i]);
+    const p = headers[i];
     if (p && isTarget(p)) {
       removed.push(lines[i]); i++;
-      while (i < lines.length && header(lines[i]) === null) { removed.push(lines[i]); i++; }
+      while (i < lines.length && headers[i] === null) { removed.push(lines[i]); i++; }
       continue;
     }
     keep.push(lines[i]); i++;
@@ -1072,8 +1268,10 @@ function removeSection(kind, prefix, name, nameRe, label) {
   while (keep.length && keep[keep.length - 1].trim() === '') keep.pop();   // 去掉留下的空行
   const next = keep.join(eol).replace(/(\r?\n)+$/, '') + eol;
 
-  const backup = backupFile(t.file);
-  fs.writeFileSync(t.file, next, 'utf8');
+  const bad = tomlWriteError(text, next);
+  if (bad) return { ok: false, error: bad };
+  const backup = backupFile(t.file, t.kind);
+  atomicWriteFileSync(t.file, next);
   log('移除 ' + (label || '项目') + ': ' + name + ' ← ' + t.file + '（备份 ' + path.basename(backup) + '）');
   return {
     ok: true,
@@ -1094,15 +1292,20 @@ function removePlugin(kind, name) {
 
 function rollbackBackup(backupName) {
   const base = path.basename(String(backupName || ''));
-  if (!/\.bak$/.test(base)) return { ok: false, error: '备份文件名不合法' };
+  const m = BACKUP_RE.exec(base);
+  if (!m) return { ok: false, error: '备份文件名不合法' };
   const full = path.join(BACKUP_DIR, base);
   if (!fs.existsSync(full)) return { ok: false, error: '备份不存在' };
-  const m = /^(.+?)\.\d{4}-\d{2}-\d{2}T[\d-]+Z\.bak$/.exec(base);
-  if (!m) return { ok: false, error: '无法识别这个备份对应哪个文件' };
-  const target = path.join(os.homedir(), '.codex', m[1]);
+  const kind = m[1] || 'codex';                    // 旧版备份没有 kind 前缀，当时只支持 Codex
+  const t = integrationTarget(kind);
+  if (!t) return { ok: false, error: '不认识这个备份所属的工具：' + kind };
+  if (path.basename(t.file) !== m[2]) {
+    return { ok: false, error: '备份与目标配置不匹配：' + m[2] + ' ≠ ' + path.basename(t.file) };
+  }
+  const target = t.file;
   if (!fs.existsSync(target)) return { ok: false, error: '原文件已不在：' + target };
-  const safety = backupFile(target);              // 回滚前再备一次，回滚也能反悔
-  fs.copyFileSync(full, target);
+  const safety = backupFile(target, kind);        // 回滚前再备一次，回滚也能反悔
+  atomicWriteFileSync(target, fs.readFileSync(full));
   log('回滚配置: ' + target + ' ← ' + base);
   return { ok: true, target, safety: path.basename(safety) };
 }
@@ -1343,7 +1546,7 @@ function sendJSON(res, code, obj) {
 
 function getIndexHtml() {
   if (typeof EMBEDDED_INDEX_HTML !== 'undefined' && EMBEDDED_INDEX_HTML) return EMBEDDED_INDEX_HTML;
-  return fs.readFileSync(path.join(APP_DIR, 'public', 'index.html'));
+  return fs.readFileSync(path.join(APP_DIR, 'public', 'index.html'), 'utf8');
 }
 
 const server = http.createServer(async (req, res) => {

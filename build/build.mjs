@@ -21,12 +21,18 @@ for (const d of [dist, work]) fs.mkdirSync(d, { recursive: true });
 
 // 1) 生成 bundle：把 index.html 内联进 server.js
 const serverSrc = fs.readFileSync(path.join(src, 'server.js'), 'utf8');
-if (/^const EMBEDDED_INDEX_HTML/m.test(serverSrc)) {
-  throw new Error('server.js 里已经存在 EMBEDDED_INDEX_HTML 声明，请先移除');
+if (/^const EMBEDDED_(INDEX_HTML|APP_VERSION)/m.test(serverSrc)) {
+  throw new Error('server.js 里已经存在 EMBEDDED_* 声明，请先移除');
 }
 const html = fs.readFileSync(path.join(src, 'public', 'index.html'), 'utf8');
+// 版本号以 package.json 为唯一事实源
+const appVersion = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 const bundlePath = path.join(work, 'app.bundle.js');
-fs.writeFileSync(bundlePath, `const EMBEDDED_INDEX_HTML = ${JSON.stringify(html)};\n` + serverSrc, 'utf8');
+fs.writeFileSync(
+  bundlePath,
+  `const EMBEDDED_INDEX_HTML = ${JSON.stringify(html)};\nconst EMBEDDED_APP_VERSION = ${JSON.stringify(appVersion)};\n` + serverSrc,
+  'utf8'
+);
 console.log('bundle  ->', bundlePath, fs.statSync(bundlePath).size, 'bytes');
 
 // 2) 生成 SEA blob
